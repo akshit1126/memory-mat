@@ -44,10 +44,15 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Solid cutting mat surface with a prominent tactile grain overlay.
+ * Solid cutting mat surface with a prominent tactile grain overlay and a soft organic
+ * ink-bleed radial ripple transition between [fromColor] and [toColor].
  */
 private const val FINE_GRAIN_MAT_AGSL = """
-    uniform float3 baseColor;
+    uniform float3 fromColor;
+    uniform float3 toColor;
+    uniform float2 rippleOrigin;
+    uniform float maxRadius;
+    uniform float rippleProgress;
     uniform float grainStrength;
     uniform float grainScalePx;
 
@@ -69,6 +74,25 @@ private const val FINE_GRAIN_MAT_AGSL = """
     }
 
     half4 main(float2 fragCoord) {
+        float3 baseColor = toColor;
+        if (rippleProgress < 0.999) {
+            float dist = length(fragCoord - rippleOrigin) / max(maxRadius, 1.0);
+            // Organic ink-bleed edge undulation so the ripple spreads softly like ink on a mat
+            float wobbleA = valueNoise(fragCoord * 0.011 + float2(3.7, 8.2)) - 0.5;
+            float wobbleB = valueNoise(fragCoord * 0.028 + float2(17.1, 5.4)) - 0.5;
+            float inkWobble = (wobbleA * 0.72 + wobbleB * 0.28) * 0.085;
+
+            float feather = 0.16;
+            float waveFront = rippleProgress * 1.60 - 0.18;
+            float inkMask = smoothstep(waveFront + feather, waveFront - feather, dist + inkWobble);
+
+            // Subtle damp-ink rim sheen right along the leading edge of the ripple
+            float rim = smoothstep(feather * 1.15, 0.0, abs((dist + inkWobble) - waveFront));
+            float rimFade = sin(clamp(rippleProgress, 0.0, 1.0) * 3.14159);
+            float3 mixed = mix(fromColor, toColor, inkMask);
+            baseColor = mixed + (toColor - mixed * 0.65) * (rim * rimFade * 0.10);
+        }
+
         float scale = max(grainScalePx, 1.0);
         float coarse = valueNoise(fragCoord / scale) - 0.5;
         float fine = valueNoise(fragCoord / (scale * 0.52) + float2(19.7, 43.1)) - 0.5;
@@ -77,6 +101,16 @@ private const val FINE_GRAIN_MAT_AGSL = """
         return half4(color, 1.0);
     }
 """
+
+data class CuttingMatBounds(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val cellSize: Float,
+    val columns: Int,
+    val rows: Int,
+)
 
 private data class CuttingMatGeometry(
     val left: Float,
@@ -92,35 +126,40 @@ private data class CuttingMatGeometry(
 
 data class CuttingMatStyle(
     val matColor: Color = CuttingMatGreenBase,
+    val inkColor: Color = CuttingMatInk,
     val grainStrength: Float = 0.18f,
     val grainSize: Dp = 0.5.dp,
     val targetMajorCellSize: Dp = 68.dp,
     val subdivisionsPerBlock: Int = 5,
     val sideScaleWidth: Dp = 32.dp,
     val topBottomScaleHeight: Dp = 18.dp,
-    val outerBorderColor: Color = CuttingMatInk.copy(alpha = 0.88f),
+    val outerBorderColor: Color = inkColor.copy(alpha = 0.88f),
     val outerBorderStroke: Dp = 1.25.dp,
-    val majorLineColor: Color = CuttingMatInk.copy(alpha = 0.64f),
+    val majorLineColor: Color = inkColor.copy(alpha = 0.64f),
     val majorLineStroke: Dp = 1.0.dp,
-    val minorLineColor: Color = CuttingMatInk.copy(alpha = 0.16f),
+    val minorLineColor: Color = inkColor.copy(alpha = 0.16f),
     val minorLineStroke: Dp = 0.6.dp,
-    val diagonalPrimaryColor: Color = CuttingMatInk.copy(alpha = 0.22f),
+    val diagonalPrimaryColor: Color = inkColor.copy(alpha = 0.22f),
     val diagonalPrimaryStroke: Dp = 0.85.dp,
-    val angleGuideColor: Color = CuttingMatInk.copy(alpha = 0.13f),
+    val angleGuideColor: Color = inkColor.copy(alpha = 0.13f),
     val angleGuideStroke: Dp = 0.65.dp,
-    val angleLabelColor: Color = CuttingMatInk.copy(alpha = 0.28f),
-    val plusMarkColor: Color = CuttingMatInk.copy(alpha = 0.85f),
+    val angleLabelColor: Color = inkColor.copy(alpha = 0.28f),
+    val plusMarkColor: Color = inkColor.copy(alpha = 0.85f),
     val plusMarkHalfLength: Dp = 3.6.dp,
     val plusMarkStroke: Dp = 1.3.dp,
-    val scaleMajorTickColor: Color = CuttingMatInk.copy(alpha = 0.80f),
-    val scaleMinorTickColor: Color = CuttingMatInk.copy(alpha = 0.36f),
-    val scaleLabelColor: Color = CuttingMatInk.copy(alpha = 0.68f),
+    val scaleMajorTickColor: Color = inkColor.copy(alpha = 0.80f),
+    val scaleMinorTickColor: Color = inkColor.copy(alpha = 0.36f),
+    val scaleLabelColor: Color = inkColor.copy(alpha = 0.68f),
 )
 
 @Composable
 fun CuttingMatBackground(
     modifier: Modifier = Modifier,
     style: CuttingMatStyle = CuttingMatStyle(),
+    previousMatColor: Color = style.matColor,
+    rippleOrigin: Offset = Offset.Zero,
+    rippleProgress: () -> Float = { 1f },
+    onBoundsMeasured: (CuttingMatBounds) -> Unit = {},
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     val density = LocalDensity.current
@@ -156,8 +195,18 @@ fun CuttingMatBackground(
         )
     }
 
-    val matLayer = rememberGraphicsLayer().apply {
+    val staticSurfaceLayer = rememberGraphicsLayer().apply {
         compositingStrategy = CompositingStrategy.Offscreen
+    }
+    val gridLayer = rememberGraphicsLayer().apply {
+        compositingStrategy = CompositingStrategy.Offscreen
+    }
+    val shaderBrush = remember(runtimeShader) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
+            ShaderBrush(runtimeShader)
+        } else {
+            null
+        }
     }
 
     val insetLeft = safeInsets.getLeft(density, layoutDirection).toFloat()
@@ -166,32 +215,52 @@ fun CuttingMatBackground(
     val insetBottom = safeInsets.getBottom(density).toFloat()
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Record the static cutting mat once into an offscreen GPU GraphicsLayer so animated
-        // overlays above never re-run text measurement, grid lines, or grain shader per frame.
+        // Cache the static grained surface and the grid/scales into offscreen GPU GraphicsLayers.
+        // At rest (rippleProgress >= 1f) both are simple texture blits; during an ink ripple,
+        // only the lightweight AGSL surface animates beneath the already-cached grid layer.
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .drawWithCache {
-                    matLayer.record {
+                    val grainScalePx = style.grainSize.toPx()
+
+                    staticSurfaceLayer.record {
                         drawMatSurface(
                             runtimeShader = runtimeShader,
-                            baseColor = style.matColor,
+                            shaderBrush = shaderBrush,
+                            fromColor = style.matColor,
+                            toColor = style.matColor,
+                            rippleOrigin = Offset.Zero,
+                            rippleProgress = 1f,
                             grainStrength = style.grainStrength,
-                            grainScalePx = style.grainSize.toPx(),
+                            grainScalePx = grainScalePx,
                         )
+                    }
 
-                        val geometry = computeMatGeometry(
-                            canvasWidth = size.width,
-                            canvasHeight = size.height,
-                            insetLeft = insetLeft,
-                            insetRight = insetRight,
-                            insetTop = insetTop,
-                            insetBottom = insetBottom,
-                            sideMargin = style.sideScaleWidth.toPx(),
-                            topBottomMargin = style.topBottomScaleHeight.toPx(),
-                            targetCellPx = style.targetMajorCellSize.toPx(),
-                        )
+                    val geometry = computeMatGeometry(
+                        canvasWidth = size.width,
+                        canvasHeight = size.height,
+                        insetLeft = insetLeft,
+                        insetRight = insetRight,
+                        insetTop = insetTop,
+                        insetBottom = insetBottom,
+                        sideMargin = style.sideScaleWidth.toPx(),
+                        topBottomMargin = style.topBottomScaleHeight.toPx(),
+                        targetCellPx = style.targetMajorCellSize.toPx(),
+                    )
+                    onBoundsMeasured(
+                        CuttingMatBounds(
+                            left = geometry.left,
+                            top = geometry.top,
+                            right = geometry.right,
+                            bottom = geometry.bottom,
+                            cellSize = geometry.cellSize,
+                            columns = geometry.columns,
+                            rows = geometry.rows,
+                        ),
+                    )
 
+                    gridLayer.record {
                         drawMinorGrid(
                             geometry = geometry,
                             subdivisions = style.subdivisionsPerBlock,
@@ -239,7 +308,22 @@ fun CuttingMatBackground(
                     }
 
                     onDrawBehind {
-                        drawLayer(matLayer)
+                        val progress = rippleProgress().coerceIn(0f, 1f)
+                        if (progress >= 0.999f || previousMatColor == style.matColor) {
+                            drawLayer(staticSurfaceLayer)
+                        } else {
+                            drawMatSurface(
+                                runtimeShader = runtimeShader,
+                                shaderBrush = shaderBrush,
+                                fromColor = previousMatColor,
+                                toColor = style.matColor,
+                                rippleOrigin = rippleOrigin,
+                                rippleProgress = progress,
+                                grainStrength = style.grainStrength,
+                                grainScalePx = grainScalePx,
+                            )
+                        }
+                        drawLayer(gridLayer)
                     }
                 },
         )
@@ -290,17 +374,32 @@ private fun computeMatGeometry(
 
 private fun DrawScope.drawMatSurface(
     runtimeShader: RuntimeShader?,
-    baseColor: Color,
+    shaderBrush: ShaderBrush?,
+    fromColor: Color,
+    toColor: Color,
+    rippleOrigin: Offset,
+    rippleProgress: Float,
     grainStrength: Float,
     grainScalePx: Float,
 ) {
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null) {
-        runtimeShader.setFloatUniform("baseColor", baseColor.red, baseColor.green, baseColor.blue)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && runtimeShader != null && shaderBrush != null) {
+        val farthestX = max(rippleOrigin.x, size.width - rippleOrigin.x)
+        val farthestY = max(rippleOrigin.y, size.height - rippleOrigin.y)
+        val maxRadius = kotlin.math.hypot(farthestX, farthestY).coerceAtLeast(1f)
+
+        runtimeShader.setFloatUniform("fromColor", fromColor.red, fromColor.green, fromColor.blue)
+        runtimeShader.setFloatUniform("toColor", toColor.red, toColor.green, toColor.blue)
+        runtimeShader.setFloatUniform("rippleOrigin", rippleOrigin.x, rippleOrigin.y)
+        runtimeShader.setFloatUniform("maxRadius", maxRadius)
+        runtimeShader.setFloatUniform("rippleProgress", rippleProgress)
         runtimeShader.setFloatUniform("grainStrength", grainStrength)
         runtimeShader.setFloatUniform("grainScalePx", grainScalePx)
-        drawRect(brush = ShaderBrush(runtimeShader), size = size)
+        drawRect(brush = shaderBrush, size = size)
     } else {
-        drawRect(color = baseColor, size = size)
+        drawRect(
+            color = androidx.compose.ui.graphics.lerp(fromColor, toColor, rippleProgress),
+            size = size,
+        )
     }
 }
 

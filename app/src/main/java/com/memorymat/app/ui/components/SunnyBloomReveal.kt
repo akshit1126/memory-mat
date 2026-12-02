@@ -2,9 +2,10 @@ package com.memorymat.app.ui.components
 
 import android.provider.Settings
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
@@ -32,10 +33,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
+private val BloomRevealEasing = CubicBezierEasing(0.32f, 0.0f, 0.18f, 1.0f)
+
 /**
  * Material 3 Expressive launch reveal that seamlessly hands off from Android's system splash
  * screen: [MaterialShapes.VerySunny] performs a springy anticipation spin, then blooms outward
- * as a rotating sunny-shaped aperture unveiling the live cutting mat underneath.
+ * past all four corners as a rotating sunny-shaped aperture unveiling the live cutting mat.
  *
  * Unmounts its overlay completely upon completion for zero steady-state overhead.
  */
@@ -75,79 +78,91 @@ fun SunnyBloomRevealContainer(
     val effectiveReady = readyToReveal || fallbackReady
 
     val motionScheme = MaterialTheme.motionScheme
-    val sunnyScale = remember { Animatable(1f) }
+    val anticipationScale = remember { Animatable(1f) }
+    val bloomProgress = remember { Animatable(0f) }
     val sunnyRotation = remember { Animatable(0f) }
     val sunnyMorphProgress = remember { Animatable(0f) }
     val emblemFillAlpha = remember { Animatable(1f) }
     val bloomRimAlpha = remember { Animatable(0f) }
     val contentScale = remember { Animatable(if (!skipReveal && animationsEnabled) 0.965f else 1f) }
 
-    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val widthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-        val heightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+    // Default matches Android 12+ 288dp splash icon container * (54/108) VerySunny ratio = 144dp
+    val baseDiameterPx = remember(initialIconDiameterPx, density) {
+        initialIconDiameterPx?.takeIf { it > 0f } ?: with(density) { 144.dp.toPx() }
+    }
 
-        // Default matches Android 12+ 288dp splash icon container * (54/108) VerySunny ratio = 144dp
-        val baseDiameterPx = remember(initialIconDiameterPx, density) {
-            initialIconDiameterPx?.takeIf { it > 0f } ?: with(density) { 144.dp.toPx() }
+    LaunchedEffect(effectiveReady, animationsEnabled) {
+        if (!effectiveReady || revealFinished) return@LaunchedEffect
+
+        val fastSpatial = motionScheme.fastSpatialSpec<Float>()
+        val slowSpatial = motionScheme.slowSpatialSpec<Float>()
+        val fastEffects = motionScheme.fastEffectsSpec<Float>()
+        val defaultEffects = motionScheme.defaultEffectsSpec<Float>()
+
+        // Beat 1: Expressive anticipation — compact spring dip + crisp 45° sunny turn
+        val anticipationScaleJob = launch {
+            anticipationScale.animateTo(0.84f, animationSpec = fastSpatial)
+        }
+        val anticipationSpinJob = launch {
+            sunnyRotation.animateTo(45f, animationSpec = fastSpatial)
+        }
+        delay(180L)
+        anticipationScaleJob.cancel()
+        anticipationSpinJob.cancel()
+
+        // Beat 2: Continuous non-overshooting bloom sweep that clears all 4 corners cleanly
+        bloomStarted = true
+
+        val bloomJob = launch {
+            bloomProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(
+                    durationMillis = 560,
+                    easing = BloomRevealEasing,
+                ),
+            )
+        }
+        val bloomSpinJob = launch {
+            sunnyRotation.animateTo(
+                targetValue = 135f,
+                animationSpec = tween(
+                    durationMillis = 560,
+                    easing = BloomRevealEasing,
+                ),
+            )
+        }
+        val bloomMorphJob = launch {
+            sunnyMorphProgress.animateTo(
+                targetValue = 0.45f,
+                animationSpec = tween(
+                    durationMillis = 560,
+                    easing = BloomRevealEasing,
+                ),
+            )
+        }
+        val emblemFadeJob = launch {
+            emblemFillAlpha.animateTo(0f, animationSpec = fastEffects)
+        }
+        val rimJob = launch {
+            bloomRimAlpha.animateTo(0.85f, animationSpec = fastEffects)
+            delay(140L)
+            bloomRimAlpha.animateTo(0f, animationSpec = defaultEffects)
+        }
+        val matSettleJob = launch {
+            contentScale.animateTo(1f, animationSpec = slowSpatial)
         }
 
-        // Factor needed for the sunny shape's inner valleys to clear all four screen corners
-        val screenDiagonal = hypot(widthPx, heightPx)
-        val fullRevealScale = (screenDiagonal / baseDiameterPx) * 1.45f
+        bloomJob.join()
+        bloomSpinJob.join()
+        bloomMorphJob.join()
+        emblemFadeJob.join()
+        rimJob.join()
+        matSettleJob.join()
 
-        LaunchedEffect(effectiveReady, animationsEnabled) {
-            if (!effectiveReady || revealFinished) return@LaunchedEffect
+        revealFinished = true
+    }
 
-            val fastSpatial = motionScheme.fastSpatialSpec<Float>()
-            val slowSpatial = motionScheme.slowSpatialSpec<Float>()
-            val fastEffects = motionScheme.fastEffectsSpec<Float>()
-            val defaultEffects = motionScheme.defaultEffectsSpec<Float>()
-
-            // Beat 1: Expressive anticipation — compact spring dip + crisp 45° sunny turn
-            val anticipationScaleJob = launch {
-                sunnyScale.animateTo(0.84f, animationSpec = fastSpatial)
-            }
-            val anticipationSpinJob = launch {
-                sunnyRotation.animateTo(45f, animationSpec = fastSpatial)
-            }
-            delay(180L)
-            anticipationScaleJob.cancel()
-            anticipationSpinJob.cancel()
-
-            // Beat 2: Sunny aperture blooms open across the cutting mat
-            bloomStarted = true
-
-            val bloomScaleJob = launch {
-                sunnyScale.animateTo(fullRevealScale, animationSpec = slowSpatial)
-            }
-            val bloomSpinJob = launch {
-                sunnyRotation.animateTo(125f, animationSpec = slowSpatial)
-            }
-            val bloomMorphJob = launch {
-                sunnyMorphProgress.animateTo(0.28f, animationSpec = slowSpatial)
-            }
-            val emblemFadeJob = launch {
-                emblemFillAlpha.animateTo(0f, animationSpec = fastEffects)
-            }
-            val rimJob = launch {
-                bloomRimAlpha.animateTo(0.85f, animationSpec = fastEffects)
-                delay(140L)
-                bloomRimAlpha.animateTo(0f, animationSpec = defaultEffects)
-            }
-            val matSettleJob = launch {
-                contentScale.animateTo(1f, animationSpec = slowSpatial)
-            }
-
-            bloomScaleJob.join()
-            bloomSpinJob.join()
-            bloomMorphJob.join()
-            emblemFadeJob.join()
-            rimJob.join()
-            matSettleJob.join()
-
-            revealFinished = true
-        }
-
+    Box(modifier = modifier.fillMaxSize()) {
         // Underlying home screen settles softly into place as the sunny mask sweeps open
         Box(
             modifier = if (revealFinished) {
@@ -182,7 +197,11 @@ fun SunnyBloomRevealContainer(
             ) {
                 val cx = size.width / 2f
                 val cy = size.height / 2f
-                val diameter = baseDiameterPx * sunnyScale.value
+                val startDiameter = baseDiameterPx * anticipationScale.value
+                // Guarantee the deepest VerySunny valley clears all four corners with generous margin
+                val fullRevealDiameter = hypot(size.width, size.height) * 1.90f
+                val t = bloomProgress.value.coerceIn(0f, 1f)
+                val diameter = startDiameter + (fullRevealDiameter - startDiameter) * t
 
                 reusablePath.reset()
                 morph.toPath(

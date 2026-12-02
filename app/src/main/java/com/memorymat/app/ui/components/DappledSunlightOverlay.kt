@@ -25,6 +25,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -59,6 +60,8 @@ private const val DAPPLED_SUNLIGHT_AGSL = """
     uniform float parallaxStrength;
     uniform float shadowIntensity;
     uniform float sunWarmth;
+    uniform float3 shadowColor;
+    uniform float3 sunColor;
 
     half4 main(float2 fragCoord) {
         float2 uv = fragCoord / max(resolution, float2(1.0, 1.0));
@@ -110,10 +113,6 @@ private const val DAPPLED_SUNLIGHT_AGSL = """
         float shadowAlpha = shadow * shadowIntensity;
         float sunAlpha = sunMask * sunWarmth;
 
-        // Cool deep-forest shadow vs luminous warm sunlit bounce
-        float3 shadowColor = float3(0.005, 0.075, 0.056);
-        float3 sunColor    = float3(0.96, 1.00, 0.78);
-
         float totalAlpha = clamp(shadowAlpha + sunAlpha, 0.0, 0.86);
         float3 premulRgb = shadowColor * shadowAlpha + sunColor * sunAlpha;
         return half4(premulRgb, totalAlpha);
@@ -155,6 +154,8 @@ private class FoliageMaskSet(
 fun DappledSunlightOverlay(
     modifier: Modifier = Modifier,
     style: DappledSunlightStyle = DappledSunlightStyle(),
+    shadowColor: () -> Color = { Color(0xFF01130E) },
+    sunColor: () -> Color = { Color(0xFFF5FFC7) },
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -340,12 +341,16 @@ fun DappledSunlightOverlay(
                 .graphicsLayer(),
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && shaderResources != null && shaderBrush != null) {
+                val sc = shadowColor()
+                val sunC = sunColor()
                 shaderResources.setFloatUniform("resolution", size.width, size.height)
                 shaderResources.setFloatUniform("time", timeSeconds.floatValue)
                 shaderResources.setFloatUniform("tilt", smoothTiltX.floatValue, smoothTiltY.floatValue)
                 shaderResources.setFloatUniform("parallaxStrength", style.parallaxStrength)
                 shaderResources.setFloatUniform("shadowIntensity", style.shadowIntensity)
                 shaderResources.setFloatUniform("sunWarmth", style.sunWarmth)
+                shaderResources.setFloatUniform("shadowColor", sc.red, sc.green, sc.blue)
+                shaderResources.setFloatUniform("sunColor", sunC.red, sunC.green, sunC.blue)
                 drawRect(brush = shaderBrush, size = size)
             } else if (fallbackImage != null) {
                 drawImage(
